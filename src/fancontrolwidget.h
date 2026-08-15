@@ -26,14 +26,16 @@ public:
     void updateFanInfo(const FanInfo& info);
     void setSensorList(const QVector<TempSensor>& sensors);
     void updateSensorBasedSpeed(int currentTemp);
+    void setUseFahrenheit(bool useFahrenheit);
+    bool isUsingFahrenheit() const { return useFahrenheit; }
     void setMacModel(const QString& model) { macModel = model; }
 
     // Settings getters
     FanMode getCurrentMode() const { return currentMode; }
     int getTargetRPM() const { return sliderRPM->value(); }
     int getSelectedSensorIndex() const { return selectedSensorIndex; }
-    int getMinTemp() const { return spinMinTemp->value(); }
-    int getMaxTemp() const { return spinMaxTemp->value(); }
+    int getMinTemp() const;
+    int getMaxTemp() const;
 
     // Settings setters
     void setMode(FanMode mode);
@@ -76,12 +78,15 @@ private:
     QSpinBox *spinMinTemp;
     QSpinBox *spinMaxTemp;
     QLabel *labelCurrentTemp;
+    bool useFahrenheit;
 
     void setupUI(const FanInfo& fanInfo);
     void updateModeIndicator(FanMode mode);
     void updateControlsVisibility();
     int calculateFanSpeed(int currentTemp, int minTemp, int maxTemp);
     QString getSensorDescription(const QString& label);
+    QString formatTemperature(int millidegrees) const;
+    int convertTemp(int temp, bool fromFahrenheit, bool toFahrenheit) const;
 };
 
 #endif // FANCONTROLWIDGET_H

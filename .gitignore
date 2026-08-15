@@ -21,3 +21,5 @@ macsfancontrol
 .DS_Store
 *~
 .claude-helper.log
+build/macsfancontrol_*.*_amd64.deb
+/build

@@ -1,17 +1,25 @@
 #include "mainwindow.h"
 #include "sensordescriptions.h"
+#include <unistd.h>
+#include <sys/file.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <QCoreApplication>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QScrollArea>
 #include <QMenuBar>
 #include <QMenu>
 #include <QAction>
+#include <QActionGroup>
 #include <QStatusBar>
 #include <QMessageBox>
 #include <QTime>
 #include <QApplication>
 #include <QDebug>
 #include <QLabel>
+#include <QPalette>
+#include <QColor>
 #include <QInputDialog>
 #include <QSettings>
 #include <QStandardPaths>
@@ -23,13 +31,27 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QCommandLineParser>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QProcess>
+#include <QCheckBox>
+#include <QLineEdit>
+#include <QVBoxLayout>
 
-MainWindow::MainWindow(QWidget *parent)
+
+
+MainWindow::MainWindow(QWidget *parent, bool nonInteractive)
     : QMainWindow(parent),
       smcInterface(new SMCInterface(this)),
       hwmonInterface(new HWMonInterface(this)),
       tempPanel(new TemperaturePanel(this)),
-      updateTimer(new QTimer(this))
+      updateTimer(new QTimer(this)),
+      nonInteractiveMode(nonInteractive),
+      initialized(false),
+      fanControlLockFd(-1),
+      hasFanControlLock(false),
+      lockWatchTimer(new QTimer(this))
 {
     bool smcAvailable = false;
     bool hwmonAvailable = false;
@@ -53,11 +75,14 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Check if at least one interface is available
     if (!smcAvailable && !hwmonAvailable) {
-        QMessageBox::critical(this, "Initialization Error",
-                            "No fan control interfaces found.\n"
-                            "Make sure you're running on compatible hardware with "
-                            "applesmc or hwmon drivers loaded.");
-        QTimer::singleShot(0, qApp, &QApplication::quit);
+        initializationErrorMessage = "No fan control interfaces found. "
+                                     "Make sure you're running on compatible hardware with "
+                                     "applesmc or hwmon drivers loaded.";
+        qCritical().noquote() << initializationErrorMessage;
+        if (!nonInteractiveMode) {
+            QMessageBox::critical(this, "Initialization Error", initializationErrorMessage);
+            QTimer::singleShot(0, qApp, &QApplication::quit);
+        }
         return;
     }
 
@@ -66,11 +91,49 @@ MainWindow::MainWindow(QWidget *parent)
     bool canWriteHWMon = hwmonAvailable && hwmonInterface->hasWritePermission();
 
     if ((smcAvailable && !canWriteSMC) || (hwmonAvailable && !canWriteHWMon)) {
-        QMessageBox::warning(this, "Permission Warning",
-                           "Application does not have write permissions to all fan interfaces.\n"
-                           "You may be able to monitor some fans but not control them.\n"
-                           "Run with: sudo macsfancontrol");
+        QString permissionWarning = "Application does not have write permissions to all fan interfaces.\n"
+                                    "You may be able to monitor some fans but not control them.\n"
+                                    "Run with: sudo macsfancontrol";
+        qWarning().noquote() << permissionWarning;
+        if (!nonInteractiveMode) {
+            QMessageBox::warning(this, "Permission Warning", permissionWarning);
+        }
     }
+
+    // Acquire the single-writer fan-control lock. The interactive GUI is
+    // allowed to take over from a running daemon (it will signal the daemon
+    // to stand down); a daemon must not displace another live instance.
+    hasFanControlLock = acquireFanControlLock(/*allowTakeover=*/!nonInteractiveMode);
+    if (!hasFanControlLock) {
+        initializationErrorMessage = "Another instance of Mac Fan Control is already "
+                                     "controlling the fans.";
+        qWarning().noquote() << initializationErrorMessage;
+        if (nonInteractiveMode) {
+            // Daemon could not acquire the lock: another instance owns it.
+            return;
+        }
+    }
+
+    // Daemon must continually verify it still owns the lock; if the GUI
+    // launches and takes over, the daemon stands down WITHOUT restoring auto
+    // mode (the GUI inherits fan control).
+    if (nonInteractiveMode) {
+        connect(lockWatchTimer, &QTimer::timeout, this, [this]() {
+            if (fanControlLockFd < 0)
+                return;
+            // Re-test the lock non-blocking. If we can re-acquire it we still
+            // own it (flock is associated with the open file description).
+            if (flock(fanControlLockFd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+                qInfo() << "Fan control lock taken over by another instance; daemon standing down.";
+                releaseFanControlLock();
+                QCoreApplication::quit();
+            }
+        });
+        lockWatchTimer->start(2000);
+    }
+
+    defaultPalette = qApp->palette();
+    defaultStyleSheet = qApp->styleSheet();
 
     setupUI();
     createMenuBar();
@@ -91,15 +154,29 @@ MainWindow::MainWindow(QWidget *parent)
     updateSensorData();
 
     statusBar()->showMessage("Ready");
+    initialized = true;
 }
 
 MainWindow::~MainWindow()
 {
+    if (!initialized)
+        return;
     // Save current settings before exit
     saveSettings();
-
-    // Restore all fans to automatic mode on exit
-    restoreAutoMode();
+    // The daemon (nonInteractiveMode) NEVER restores auto mode on its own. It
+    // is a failsafe that keeps the fans at the saved preset until the GUI
+    // takes over. On GUI takeover the GUI immediately applies its own settings,
+    // so restoring auto here would only cause a brief fan-speed blip. On system
+    // shutdown the fans are powered off anyway, so restoring auto is pointless.
+    //
+    // The interactive GUI, however, SHOULD restore auto mode when it exits:
+    // once the user closes the GUI, nothing is controlling the fans anymore, so
+    // falling back to the firmware's automatic curve is the correct behavior.
+    if (!nonInteractiveMode) {
+        restoreAutoMode();
+    }
+    // Release the single-writer lock so another instance can take over.
+    releaseFanControlLock();
 }
 
 void MainWindow::setupUI()
@@ -200,7 +277,6 @@ void MainWindow::setupUI()
 
     // Initialize sensor list in fan widgets
     updateSensorListInFanWidgets();
-
     fanLayout->addStretch();
 
     // Add content to scroll area
@@ -225,6 +301,28 @@ void MainWindow::createMenuBar()
 {
     // File menu
     QMenu *fileMenu = menuBar()->addMenu("&File");
+
+    QMenu *themeMenu = fileMenu->addMenu("&Theme");
+    QActionGroup *themeGroup = new QActionGroup(this);
+    themeGroup->setExclusive(true);
+
+    QAction *lightThemeAction = new QAction("&Light Mode", this);
+    lightThemeAction->setCheckable(true);
+    connect(lightThemeAction, &QAction::triggered, this, &MainWindow::setLightTheme);
+    themeGroup->addAction(lightThemeAction);
+    themeMenu->addAction(lightThemeAction);
+
+    QAction *darkThemeAction = new QAction("&Dark Mode", this);
+    darkThemeAction->setCheckable(true);
+    connect(darkThemeAction, &QAction::triggered, this, &MainWindow::setDarkTheme);
+    themeGroup->addAction(darkThemeAction);
+    themeMenu->addAction(darkThemeAction);
+
+    if (currentTheme == ThemeDark) {
+        darkThemeAction->setChecked(true);
+    } else {
+        lightThemeAction->setChecked(true);
+    }
 
     QAction *exitAction = new QAction("E&xit", this);
     exitAction->setShortcut(QKeySequence::Quit);
@@ -297,10 +395,71 @@ void MainWindow::connectSignals()
     // Connect SMC interface signals
     connect(smcInterface, &SMCInterface::error, this, &MainWindow::showError);
     connect(smcInterface, &SMCInterface::warning, this, &MainWindow::showWarning);
+    connect(tempPanel, &TemperaturePanel::unitChanged, this, &MainWindow::onTemperatureUnitChanged);
+}
+
+void MainWindow::setLightTheme()
+{
+    applyTheme(ThemeLight);
+}
+
+void MainWindow::setDarkTheme()
+{
+    applyTheme(ThemeDark);
+}
+
+void MainWindow::applyTheme(ThemeMode theme)
+{
+    currentTheme = theme;
+    if (theme == ThemeDark) {
+        qApp->setStyleSheet(
+            "QWidget { background-color: #2b2b2b; color: #e8e8e8; }"
+            "QMenuBar, QMenu, QStatusBar { background-color: #212121; color: #e8e8e8; }"
+            "QMenu::item:selected { background-color: #3a6ea5; color: #ffffff; }"
+            "QPushButton, QComboBox, QSpinBox, QLineEdit, QTextEdit { background-color: #353535; color: #e8e8e8; border: 1px solid #555555; }"
+            "QToolTip { color: #ffffff; background-color: #2a2a2a; border: 1px solid #ffffff; }"
+        );
+        QPalette darkPalette;
+        darkPalette.setColor(QPalette::Window, QColor(43, 43, 43));
+        darkPalette.setColor(QPalette::WindowText, Qt::white);
+        darkPalette.setColor(QPalette::Base, QColor(35, 35, 35));
+        darkPalette.setColor(QPalette::AlternateBase, QColor(53, 53, 53));
+        darkPalette.setColor(QPalette::ToolTipBase, Qt::white);
+        darkPalette.setColor(QPalette::ToolTipText, Qt::white);
+        darkPalette.setColor(QPalette::Text, Qt::white);
+        darkPalette.setColor(QPalette::Button, QColor(53, 53, 53));
+        darkPalette.setColor(QPalette::ButtonText, Qt::white);
+        darkPalette.setColor(QPalette::BrightText, Qt::red);
+        darkPalette.setColor(QPalette::Link, QColor(42, 130, 218));
+        darkPalette.setColor(QPalette::Highlight, QColor(42, 130, 218));
+        darkPalette.setColor(QPalette::HighlightedText, Qt::white);
+        qApp->setPalette(darkPalette);
+    } else {
+        qApp->setStyleSheet(defaultStyleSheet);
+        qApp->setPalette(defaultPalette);
+    }
+
+    // Force all widgets to refresh after theme change.
+    qApp->style()->unpolish(qApp);
+    qApp->style()->polish(qApp);
+    for (QWidget *widget : QApplication::allWidgets()) {
+        if (widget) {
+            widget->style()->unpolish(widget);
+            widget->style()->polish(widget);
+            widget->update();
+        }
+    }
 }
 
 void MainWindow::updateSensorData()
 {
+    // The boot daemon applies its preset once at startup and then only
+    // re-asserts fans whose actual sysfs state has drifted (see
+    // ensureBootPresetApplied()). Sensor-based fan speeds are still
+    // recomputed every tick below, which is required for the ramp curve.
+    if (nonInteractiveMode && !activeBootPreset.isEmpty()) {
+        ensureBootPresetApplied();
+    }
     // Get temperature readings from both sources
     QVector<TempSensor> smcTemps = smcInterface->getTemperatures();
     QVector<HWMonSensor> hwmonSensors = hwmonInterface->getTemperatures();
@@ -357,6 +516,16 @@ void MainWindow::updateSensorData()
     statusBar()->showMessage(QString("Last update: %1").arg(QTime::currentTime().toString("hh:mm:ss")));
 }
 
+void MainWindow::onTemperatureUnitChanged(bool useFahrenheit)
+{
+    for (FanControlWidget* fanWidget : fanWidgets) {
+        fanWidget->setUseFahrenheit(useFahrenheit);
+    }
+
+    // Refresh sensor labels so the sensor dropdown unit labels update
+    updateSensorListInFanWidgets();
+}
+
 void MainWindow::showError(const QString& message)
 {
     // Show error in status bar
@@ -368,9 +537,11 @@ void MainWindow::showError(const QString& message)
     // For critical permission errors, show dialog
     if (message.contains("permission", Qt::CaseInsensitive) ||
         message.contains("root", Qt::CaseInsensitive)) {
-        QMessageBox::critical(this, "Permission Error",
-                            "Cannot write to SMC interface.\n\n" + message +
-                            "\n\nPlease run with: sudo macsfancontrol");
+        if (!nonInteractiveMode) {
+            QMessageBox::critical(this, "Permission Error",
+                                "Cannot write to SMC interface.\n\n" + message +
+                                "\n\nPlease run with: sudo macsfancontrol");
+        }
     }
 }
 
@@ -590,6 +761,101 @@ void MainWindow::restoreAutoMode()
     }
 }
 
+
+// --- Single-writer fan-control lock -------------------------------------
+// Prevents multiple instances (e.g. a boot daemon and the interactive GUI,
+// or two daemons from leftover systemd units) from writing to the same
+// sysfs fan files at the same time. Without this, a daemon reapplying its
+// preset every second silently overwrites whatever the user sets in the GUI.
+//
+// Strategy: an exclusive flock() on /run/macsfancontrol.lock, with the
+// holder's PID written into the file. The interactive GUI is allowed to
+// take over: it asks the current holder to quit (SIGTERM) and then acquires
+// the lock. A daemon never displaces an existing holder.
+static int readLockHolderPid(int fd)
+{
+    char buf[32] = {0};
+    if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
+        return -1;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n <= 0)
+        return -1;
+    bool ok = false;
+    int pid = QByteArray(buf).trimmed().toInt(&ok);
+    return ok ? pid : -1;
+}
+static void writeLockHolderPid(int fd)
+{
+    if (ftruncate(fd, 0) == -1)
+        return;
+    lseek(fd, 0, SEEK_SET);
+    QByteArray pid = QByteArray::number(QCoreApplication::applicationPid());
+    ssize_t written = ::write(fd, pid.constData(), pid.size());
+    (void)written;
+}
+
+bool MainWindow::acquireFanControlLock(bool allowTakeover)
+{
+    const char *lockPath = "/run/macsfancontrol.lock";
+    int fd = ::open(lockPath, O_RDWR | O_CREAT, 064);
+    if (fd < 0) {
+        qWarning() << "Cannot open fan control lock" << lockPath << ":" << strerror(errno);
+        // If /run is not writable (unlikely for root), continue without the
+        // lock rather than blocking fan control entirely.
+        return true;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        fanControlLockFd = fd;
+        writeLockHolderPid(fd);
+        return true;
+    }
+    // Lock is held by someone else (e.g. the boot daemon).
+    int holderPid = readLockHolderPid(fd);
+    if (!allowTakeover) {
+        // A daemon must never displace another live instance.
+        ::close(fd);
+        return false;
+    }
+    // GUI takeover: the boot daemon is only a failsafe that ramps fans up at
+    // boot when the machine is unattended. Once the user launches the GUI,
+    // the GUI takes precedence. Politely ask the daemon to stand down (it
+    // restores auto mode and exits on SIGTERM), then acquire the lock.
+    if (holderPid > 0 && holderPid != QCoreApplication::applicationPid()) {
+        if (::kill(holderPid, SIGTERM) == 0) {
+            for (int i = 0; i < 20; ++i) {  // up to ~2s
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                    fanControlLockFd = fd;
+                    writeLockHolderPid(fd);
+                    return true;
+                }
+                usleep(100 * 1000);
+            }
+        }
+    }
+    // Last resort: blocking acquire (holder died without releasing).
+    if (flock(fd, LOCK_EX) == 0) {
+        fanControlLockFd = fd;
+        writeLockHolderPid(fd);
+        return true;
+    }
+    ::close(fd);
+    return false;
+}
+
+void MainWindow::releaseFanControlLock()
+{
+    if (fanControlLockFd >= 0) {
+        if (ftruncate(fanControlLockFd, 0) == 0)
+            writeLockHolderPid(fanControlLockFd);
+        flock(fanControlLockFd, LOCK_UN);
+        ::close(fanControlLockFd);
+        fanControlLockFd = -1;
+    }
+    hasFanControlLock = false;
+}
+// ------------------------------------------------------------------------
+
+
 void MainWindow::onManualModeRequested(int fanWidgetIndex, bool enable)
 {
     if (fanWidgetIndex < 0 || fanWidgetIndex >= fanWidgets.size()) {
@@ -668,10 +934,11 @@ void MainWindow::updateSensorListInFanWidgets()
 void MainWindow::saveSettings()
 {
     QSettings settings("macsfancontrol", "macsfancontrol-qt");
-
     settings.beginGroup("LastSession");
     settings.setValue("fanCount", fanWidgets.size());
-
+    settings.setValue("useFahrenheit", tempPanel->isUsingFahrenheit());
+    settings.setValue("canonicalCelsius", true);
+    settings.setValue("theme", currentTheme == ThemeDark ? "dark" : "light");
     for (int i = 0; i < fanWidgets.size(); i++) {
         settings.beginGroup(QString("Fan%1").arg(i));
         settings.setValue("mode", static_cast<int>(fanWidgets[i]->getCurrentMode()));
@@ -681,7 +948,6 @@ void MainWindow::saveSettings()
         settings.setValue("maxTemp", fanWidgets[i]->getMaxTemp());
         settings.endGroup();
     }
-
     settings.endGroup();
     qDebug() << "Settings saved";
 }
@@ -689,9 +955,16 @@ void MainWindow::saveSettings()
 void MainWindow::loadSettings()
 {
     QSettings settings("macsfancontrol", "macsfancontrol-qt");
-
     settings.beginGroup("LastSession");
     int savedFanCount = settings.value("fanCount", 0).toInt();
+    bool savedUseFahrenheit = settings.value("useFahrenheit", false).toBool();
+    bool canonicalCelsius = settings.value("canonicalCelsius", false).toBool();
+    QString savedTheme = settings.value("theme", "light").toString();
+    if (savedTheme == "dark") {
+        applyTheme(ThemeDark);
+    } else {
+        applyTheme(ThemeLight);
+    }
 
     if (savedFanCount != fanWidgets.size()) {
         qDebug() << "Fan count mismatch, skipping settings load";
@@ -699,31 +972,100 @@ void MainWindow::loadSettings()
         return;
     }
 
-    for (int i = 0; i < fanWidgets.size(); i++) {
-        settings.beginGroup(QString("Fan%1").arg(i));
+    tempPanel->setUseFahrenheit(savedUseFahrenheit);
+    onTemperatureUnitChanged(savedUseFahrenheit);
 
-        FanMode mode = static_cast<FanMode>(settings.value("mode", MODE_AUTO).toInt());
-        int targetRPM = settings.value("targetRPM", 2000).toInt();
-        int sensorIndex = settings.value("sensorIndex", -1).toInt();
-        int minTemp = settings.value("minTemp", 40).toInt();
-        int maxTemp = settings.value("maxTemp", 80).toInt();
-
-        applyFanSettings(i, mode, targetRPM, sensorIndex, minTemp, maxTemp);
-
-        settings.endGroup();
+    // The daemon must NOT apply the last session's fan settings: it should
+    // only ever apply the preset marked "Launch at Boot" (loaded later via
+    // loadBootPreset()). Applying the last session here would make the daemon
+    // drive the fans with the last loaded preset regardless of the boot flag.
+    if (!nonInteractiveMode) {
+        for (int i = 0; i < fanWidgets.size(); i++) {
+            settings.beginGroup(QString("Fan%1").arg(i));
+            FanMode mode = static_cast<FanMode>(settings.value("mode", MODE_AUTO).toInt());
+            int targetRPM = settings.value("targetRPM", 2000).toInt();
+            int sensorIndex = settings.value("sensorIndex", -1).toInt();
+            int minTemp = settings.value("minTemp", 40).toInt();
+            int maxTemp = settings.value("maxTemp", 80).toInt();
+            if (!canonicalCelsius && (minTemp > 100 || maxTemp > 120)) {
+                minTemp = qRound((minTemp - 32.0) * 5.0 / 9.0);
+                maxTemp = qRound((maxTemp - 32.0) * 5.0 / 9.0);
+            }
+            applyFanSettings(i, mode, targetRPM, sensorIndex, minTemp, maxTemp);
+            settings.endGroup();
+        }
     }
 
     settings.endGroup();
     qDebug() << "Settings loaded";
 }
 
-void MainWindow::savePresetToSettings(const QString& presetName)
+void MainWindow::setPresetLaunchAtBoot(const QString& presetName, bool launchAtBoot)
 {
     QSettings settings("macsfancontrol", "macsfancontrol-qt");
+    settings.beginGroup("Presets");
+    if (launchAtBoot) {
+        // Marking a preset for boot overrides/deactivates any other preset
+        // that was previously marked. Unmarking (launchAtBoot == false) must
+        // NOT clear other presets' flags, so a marking persists regardless of
+        // cancelling, selecting, or loading another preset.
+        QStringList presets = settings.childGroups();
+        for (const QString& otherPreset : presets) {
+            if (otherPreset == presetName) {
+                continue;
+            }
 
+            settings.beginGroup(otherPreset);
+            settings.setValue("launchAtBoot", false);
+            settings.endGroup();
+        }
+    }
+
+    settings.beginGroup(presetName);
+    settings.setValue("launchAtBoot", launchAtBoot);
+    settings.endGroup();
+
+    settings.endGroup();
+}
+
+bool MainWindow::createUserAutostart(const QString& presetName)
+{
+    Q_UNUSED(presetName);
+    // Boot launch is handled by the packaged systemd service
+    // (macsfancontrol.service, WantedBy=multi-user.target). The service runs
+    // /usr/bin/macsfancontrol-boot, which execs the daemon; the daemon reads
+    // the preset marked "launchAtBoot" from QSettings and applies it.
+    //
+    // Nothing to do here beyond ensuring the service is enabled. If it is not
+    // (e.g. the package was installed without systemd), warn the user.
+    if (QFile::exists("/run/systemd/system")) {
+        QProcess proc;
+        proc.start("systemctl", QStringList() << "is-enabled" << "macsfancontrol.service");
+        proc.waitForFinished(2000);
+        QString out = QString::fromLocal8Bit(proc.readAllStandardOutput()).trimmed();
+        if (out != "enabled") {
+            qWarning() << "macsfancontrol.service is not enabled; boot launch will not work.";
+        }
+    }
+    return true;
+}
+
+void MainWindow::removeUserAutostart()
+{
+    qWarning() << "No action needed; boot launch is handled by the system service";
+}
+
+void MainWindow::savePresetToSettings(const QString& presetName, bool launchAtBoot)
+{
+    setPresetLaunchAtBoot(presetName, launchAtBoot);
+
+    QSettings settings("macsfancontrol", "macsfancontrol-qt");
     settings.beginGroup("Presets");
     settings.beginGroup(presetName);
+
     settings.setValue("fanCount", fanWidgets.size());
+    settings.setValue("launchAtBoot", launchAtBoot);
+    settings.setValue("canonicalCelsius", true);
 
     for (int i = 0; i < fanWidgets.size(); i++) {
         settings.beginGroup(QString("Fan%1").arg(i));
@@ -734,45 +1076,188 @@ void MainWindow::savePresetToSettings(const QString& presetName)
         settings.setValue("maxTemp", fanWidgets[i]->getMaxTemp());
         settings.endGroup();
     }
-
     settings.endGroup();
     settings.endGroup();
     qDebug() << "Preset saved:" << presetName;
 }
 
-void MainWindow::loadPresetFromSettings(const QString& presetName)
+bool MainWindow::loadPresetFromSettings(const QString& presetName)
 {
     QSettings settings("macsfancontrol", "macsfancontrol-qt");
-
     settings.beginGroup("Presets");
+    if (!settings.childGroups().contains(presetName)) {
+        if (!nonInteractiveMode) {
+            QMessageBox::warning(this, "Preset Error", QString("Preset '%1' does not exist.").arg(presetName));
+        } else {
+            qWarning() << "Preset" << presetName << "does not exist.";
+        }
+        settings.endGroup();
+        return false;
+    }
     settings.beginGroup(presetName);
     int savedFanCount = settings.value("fanCount", 0).toInt();
-
     if (savedFanCount != fanWidgets.size()) {
-        QMessageBox::warning(this, "Preset Error",
-                           "This preset was saved with a different fan configuration.");
+        if (!nonInteractiveMode) {
+            QMessageBox::warning(this, "Preset Error",
+                               "This preset was saved with a different fan configuration.");
+        } else {
+            qWarning() << "Preset" << presetName << "was saved with a different fan configuration.";
+        }
         settings.endGroup();
         settings.endGroup();
-        return;
+        return false;
+    }
+    bool launchAtBoot = settings.value("launchAtBoot", false).toBool();
+    bool canonicalCelsius = settings.value("canonicalCelsius", false).toBool();
+    if (launchAtBoot) {
+        // Use per-user autostart for all users (systemd installer removed)
+        createUserAutostart(presetName);
     }
 
     for (int i = 0; i < fanWidgets.size(); i++) {
         settings.beginGroup(QString("Fan%1").arg(i));
-
         FanMode mode = static_cast<FanMode>(settings.value("mode", MODE_AUTO).toInt());
         int targetRPM = settings.value("targetRPM", 2000).toInt();
         int sensorIndex = settings.value("sensorIndex", -1).toInt();
         int minTemp = settings.value("minTemp", 40).toInt();
         int maxTemp = settings.value("maxTemp", 80).toInt();
-
+        if (!canonicalCelsius && (minTemp > 100 || maxTemp > 120)) {
+            minTemp = qRound((minTemp - 32.0) * 5.0 / 9.0);
+            maxTemp = qRound((maxTemp - 32.0) * 5.0 / 9.0);
+        }
         applyFanSettings(i, mode, targetRPM, sensorIndex, minTemp, maxTemp);
-
         settings.endGroup();
     }
-
     settings.endGroup();
     settings.endGroup();
     qDebug() << "Preset loaded:" << presetName;
+    return true;
+}
+bool MainWindow::loadPresetByName(const QString& presetName)
+{
+    if (loadPresetFromSettings(presetName)) {
+        activeBootPreset = presetName;
+        bootPresetAppliedOnce = true;
+        return true;
+    }
+    return false;
+}
+
+void MainWindow::ensureBootPresetApplied()
+{
+    // In steady state the applesmc/hwmon drivers hold whatever control values
+    // were last written, so re-parsing the preset and rewriting every fan's
+    // sysfs files once per second is pure waste (and spawns a `systemctl`
+    // subprocess each time via createUserAutostart()). The preset is loaded
+    // once (bootPresetAppliedOnce, set by loadPresetByName) and fans are only
+    // re-asserted here when their ACTUAL sysfs state has drifted from the
+    // intended values (e.g. applesmc driver re-insert, an external tool
+    // flipping fanN_manual back to auto, a transient write failure). This
+    // keeps the "Load at Boot" self-healing guarantee with zero steady-state
+    // writes, config reads, subprocesses, or log spam.
+    for (int i = 0; i < fanWidgets.size(); i++) {
+        FanMode mode = fanWidgets[i]->getCurrentMode();
+        bool wantManual = (mode == MODE_MANUAL || mode == MODE_SENSOR_BASED);
+
+        FanSource source = fanSources[i];
+        int sourceIndex = fanSourceIndices[i];
+        bool isManual = false;
+        bool hasTarget = false;
+        int targetRPM = 0;
+
+        bool ok = (source == FAN_SOURCE_SMC)
+                ? smcInterface->getFanControlState(sourceIndex, isManual, hasTarget, targetRPM)
+                : hwmonInterface->getFanControlState(sourceIndex, isManual, hasTarget, targetRPM);
+        if (!ok) {
+            // Read failure (or PWM-only hwmon fan without a readable target);
+            // skip this round rather than churn writes.
+            continue;
+        }
+
+        if (isManual != wantManual) {
+            reapplyFanFromPreset(i);
+            continue;
+        }
+
+        // Manual fans: re-apply only if the driver's set point drifted.
+        // (Tiny tolerance guards against platform-specific rounding.)
+        if (mode == MODE_MANUAL && hasTarget &&
+            qAbs(targetRPM - fanWidgets[i]->getTargetRPM()) > 10) {
+            reapplyFanFromPreset(i);
+        }
+        // MODE_SENSOR_BASED: the set point is recomputed every tick in
+        // updateSensorData(); only the manual flag needed checking above.
+    }
+}
+
+void MainWindow::reapplyFanFromPreset(int fanIndex)
+{
+    applyFanSettings(fanIndex,
+                     fanWidgets[fanIndex]->getCurrentMode(),
+                     fanWidgets[fanIndex]->getTargetRPM(),
+                     sensorSettings[fanIndex].sensorIndex,
+                     sensorSettings[fanIndex].minTemp,
+                     sensorSettings[fanIndex].maxTemp);
+    qInfo() << "Re-applied boot preset to fan" << (fanIndex + 1);
+}
+QString MainWindow::getBootPresetName() const
+{
+    QSettings settings("macsfancontrol", "macsfancontrol-qt");
+    settings.beginGroup("Presets");
+    QStringList presets = settings.childGroups();
+    for (const QString& preset : presets) {
+        settings.beginGroup(preset);
+        bool launchAtBoot = settings.value("launchAtBoot", false).toBool();
+        settings.endGroup();
+        if (launchAtBoot) {
+            settings.endGroup();
+            return preset;
+        }
+    }
+    settings.endGroup();
+    return QString();
+}
+bool MainWindow::loadBootPreset()
+{
+    QString bootPreset = getBootPresetName();
+    if (bootPreset.isEmpty()) {
+        qDebug() << "No preset set to launch at boot.";
+        return false;
+    }
+    qDebug() << "Loading boot preset:" << bootPreset;
+    if (loadPresetByName(bootPreset)) {
+        activeBootPreset = bootPreset;
+        return true;
+    }
+    return false;
+}
+
+// Boot launch is handled by the packaged systemd service and helper script.
+
+MainWindow::PresetBootChoice MainWindow::promptForPresetLaunchAtBoot(const QString& presetName, bool currentValue)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle("Preset launch options");
+    dialog.setModal(true);
+
+    QVBoxLayout *layout = new QVBoxLayout(&dialog);
+    QLabel *label = new QLabel(QString("Preset: %1").arg(presetName), &dialog);
+    layout->addWidget(label);
+
+    QCheckBox *checkBox = new QCheckBox("Launch at Boot", &dialog);
+    checkBox->setChecked(currentValue);
+    layout->addWidget(checkBox);
+
+    QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return PresetBootCancelled;
+    }
+    return checkBox->isChecked() ? PresetBootLaunchAtBoot : PresetBootNoBoot;
 }
 
 void MainWindow::applyFanSettings(int fanIndex, FanMode mode, int targetRPM, int sensorIndex, int minTemp, int maxTemp)
@@ -832,10 +1317,31 @@ void MainWindow::savePreset()
                                                QLineEdit::Normal,
                                                "", &ok);
 
-    if (ok && !presetName.isEmpty()) {
-        savePresetToSettings(presetName);
-        statusBar()->showMessage(QString("Preset '%1' saved").arg(presetName), 3000);
+    if (!ok || presetName.isEmpty()) {
+        return;
     }
+
+    bool launchAtBoot = false;
+    QSettings settings("macsfancontrol", "macsfancontrol-qt");
+    settings.beginGroup("Presets");
+    settings.beginGroup(presetName);
+    launchAtBoot = settings.value("launchAtBoot", false).toBool();
+    settings.endGroup();
+    settings.endGroup();
+
+    PresetBootChoice choice = promptForPresetLaunchAtBoot(presetName, launchAtBoot);
+    if (choice == PresetBootCancelled) {
+        return;  // User cancelled: don't save, don't change any boot flags.
+    }
+    bool enableBoot = (choice == PresetBootLaunchAtBoot);
+    savePresetToSettings(presetName, enableBoot);
+    if (enableBoot) {
+        createUserAutostart(presetName);
+    } else {
+        // If the user disabled launch at boot, remove any per-user autostart file
+        removeUserAutostart();
+    }
+    statusBar()->showMessage(QString("Preset '%1' saved").arg(presetName), 3000);
 }
 
 void MainWindow::loadPreset()
@@ -857,8 +1363,29 @@ void MainWindow::loadPreset()
                                               presets, 0, false, &ok);
 
     if (ok && !presetName.isEmpty()) {
-        loadPresetFromSettings(presetName);
-        statusBar()->showMessage(QString("Preset '%1' loaded").arg(presetName), 3000);
+        bool launchAtBoot = false;
+        QSettings settings("macsfancontrol", "macsfancontrol-qt");
+        settings.beginGroup("Presets");
+        settings.beginGroup(presetName);
+        launchAtBoot = settings.value("launchAtBoot", false).toBool();
+        settings.endGroup();
+        settings.endGroup();
+
+        PresetBootChoice choice = promptForPresetLaunchAtBoot(presetName, launchAtBoot);
+        if (choice == PresetBootCancelled) {
+            return;  // User cancelled: don't load the preset, don't change boot flags.
+        }
+        bool enableBoot = (choice == PresetBootLaunchAtBoot);
+        setPresetLaunchAtBoot(presetName, enableBoot);
+        if (enableBoot) {
+            createUserAutostart(presetName);
+        } else {
+            removeUserAutostart();
+        }
+
+        if (loadPresetByName(presetName)) {
+            statusBar()->showMessage(QString("Preset '%1' loaded").arg(presetName), 3000);
+        }
     }
 }
 
@@ -963,6 +1490,7 @@ void MainWindow::exportPreset()
         settings.endGroup();
     }
     root["fans"] = fans;
+    root["canonicalCelsius"] = true;
 
     settings.endGroup();
     settings.endGroup();
@@ -1077,19 +1605,26 @@ void MainWindow::importPreset()
 
     // Save to settings
     QJsonArray fans = root.value("fans").toArray();
+    bool canonicalCelsius = root.value("canonicalCelsius").toBool(false);
     QSettings settings("macsfancontrol", "macsfancontrol-qt");
     settings.beginGroup("Presets");
     settings.beginGroup(saveName);
     settings.setValue("fanCount", qMin(fans.size(), fanWidgets.size()));
-
+    settings.setValue("canonicalCelsius", true);
     for (int i = 0; i < qMin(fans.size(), fanWidgets.size()); i++) {
         QJsonObject fan = fans.at(i).toObject();
         settings.beginGroup(QString("Fan%1").arg(i));
         settings.setValue("mode", fan.value("mode").toInt(MODE_AUTO));
         settings.setValue("targetRPM", fan.value("targetRPM").toInt(0));
         settings.setValue("sensorIndex", fan.value("sensorIndex").toInt(-1));
-        settings.setValue("minTemp", fan.value("minTemp").toInt(0));
-        settings.setValue("maxTemp", fan.value("maxTemp").toInt(0));
+        int minTemp = fan.value("minTemp").toInt(0);
+        int maxTemp = fan.value("maxTemp").toInt(0);
+        if (!canonicalCelsius && (minTemp > 100 || maxTemp > 120)) {
+            minTemp = qRound((minTemp - 32.0) * 5.0 / 9.0);
+            maxTemp = qRound((maxTemp - 32.0) * 5.0 / 9.0);
+        }
+        settings.setValue("minTemp", minTemp);
+        settings.setValue("maxTemp", maxTemp);
         settings.endGroup();
     }
 

@@ -1,3 +1,8 @@
+<div align="center">
+             <img src="/macsfancontrol.png" width="400" />
+</div>
+
+
 # Mac Fan Control for Linux (Qt5)
 
 A Qt5 GUI application for controlling Apple SMC (System Management Controller) fans on Mac hardware running Linux.
@@ -9,6 +14,10 @@ A Qt5 GUI application for controlling Apple SMC (System Management Controller) f
 - **Safety enforcement**: Automatic min/max RPM limits to prevent hardware damage
 - **Temperature display**: Monitor all 68 temperature sensors with color-coded values
 - **Clean interface**: Intuitive Qt5 GUI similar to macsfancontrol for macOS
+
+<div align="center">
+             <img src="/window1.png" width="700" />
+</div>
 
 ## Requirements
 
@@ -52,6 +61,9 @@ make
 
 # The executable will be created in the current directory
 ls -l macsfancontrol
+
+# Optionally, Create the .deb installer.
+./build_deb.sh
 ```
 
 ### On macOS (using Docker)
@@ -127,6 +139,9 @@ Each fan has its own control widget with three operating modes:
     - Between min/max → linear interpolation between min and max RPM
   - Current temperature of selected sensor is displayed in real-time
 
+  - Save a preset and toggle 'Load at Boot'.
+    This will create a daemon that will launch saved settings when you boot linux.
+
 #### Common Controls
 
 - **Current RPM**: Real-time display of actual fan speed (updates every second)
@@ -138,10 +153,13 @@ Each fan has its own control widget with three operating modes:
 #### Example: Sensor-Based Setup
 
 For GPU cooling, you might configure:
-- **Sensor**: TCAG (GPU temp sensor) - typically reading 60-85°C
+- **Sensor**: TG0D (GPU diode) - typically reading 60-85°C
 - **Min Temp**: 50°C → Fan runs at minimum speed below 50°C
 - **Max Temp**: 85°C → Fan runs at maximum speed above 85°C
 - **Between**: At 67.5°C (midpoint), fan runs at 50% speed
+> Note: On Mac Pro models, TCAG/TCBG are dummy SMC keys with no physical
+> sensor behind them (they always report 80.0°C) and are filtered out of the
+> sensor list. Use TG0D/TG1D for GPU temperatures instead.
 
 ### Temperature Monitoring
 
